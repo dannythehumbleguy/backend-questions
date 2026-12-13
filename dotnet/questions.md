@@ -35,10 +35,58 @@ lock(B)
 - **Semaphore** - ограничивает кол-во потоков, которые одновременно имеют доступ к ресурсу.
 - **Interlocked** - предоставляет атомарные операции для переменных, в основном числовых, доступных нескольким потокам.
 
+>## Что означает ключевое слово volatile в C#?
+
+`volatile` — модификатор поля, который ограничивает оптимизации доступа к нему и задаёт порядок операций с памятью.
+
+**Пример безопасной публикации ссылки на Singleton**
+
+```csharp
+public class Singleton
+{
+    private static volatile Singleton? _instance;
+
+    private static readonly object _sync = new();
+
+    private Singleton()
+    {
+    }
+
+    public static Singleton Instance
+    {
+        get
+        {
+            // Acquire: поток, увидевший здесь готовую ссылку, может сразу
+            // использовать объект. Ему уже видны записи, сделанные при инициализации.
+            var instance = _instance;
+            if (instance is not null)
+                return instance;
+
+            lock (_sync)
+            {
+                // Пока поток ждал lock, другой поток мог уже создать экземпляр.
+                if (_instance is null)
+                    // Release: записи при инициализации объекта предшествуют
+                    // публикации ссылки в volatile-поле _instance.
+                    _instance = new Singleton();
+
+                return _instance;
+            }
+        }
+    }
+}
+```
+
+**Пример оптимизации чтения в цикле**
+
+Например, один поток ждёт в цикле `while (!_ready) { }`, а другой устанавливает `_ready = true`. Для обычного поля JIT-компилятор вправе вынести чтение за пределы цикла. Тогда цикл будет проверять однажды прочитанное значение и может продолжаться даже после установки флага. При объявлении `private volatile bool _ready;` каждая проверка условия заново читает поле.
+
+Если все обращения к полю уже защищены одним `lock`, отдельный `volatile` избыточен.
+
 >## Что такое ValueTask<T> и зачем он нужен?
 > Частота: часто
 
-**ValueTask\<T>** - это обертка над Task\<T> или T, которая является структурой. Нужна она для того, чтобы избавиться от лишних аллокаций Task\<T> на куче.
+`ValueTask<T>` — структура, которая может хранить готовый результат `T`, ссылаться на `Task<T>` или на источник результата `IValueTaskSource<T>`. Это позволяет вернуть готовое значение или переиспользовать источник, экономя на выделении отдельного `Task<T>` для каждого вызова.
 
 >## Когда используем ValueTask<T>?
 > Частота: средне
@@ -64,10 +112,10 @@ Task<int> t = SomeValueTaskReturningMethodAsync().AsTask();
 // but it could still be ok
 ValueTask<int> vt = SomeValueTaskReturningMethodAsync();
 
-// BAD: awaits multiple times
+// Ошибка: два await одного ValueTask.
 ValueTask<int> vt = SomeValueTaskReturningMethodAsync();
 int result = await vt;
-int result2 = await vt;
+int result2 = await vt; // Источник уже мог перейти к следующей операции.
 
 // BAD: awaits concurrently (and, by definition then, multiple times)
 ValueTask<int> vt = SomeValueTaskReturningMethodAsync();
@@ -78,6 +126,10 @@ Task.Run(async () => await vt);
 ValueTask<int> vt = SomeValueTaskReturningMethodAsync();
 int result = vt.GetAwaiter().GetResult();
 ```
+
+**Почему второй `await vt` может упасть?** При работе с пулом `vt` хранит ссылку на переиспользуемый объект `IValueTaskSource<int>` и версию операции. Первый `await` получает результат, после чего реализация может вернуть источник в пул. Следующий вызов может взять тот же источник уже с новой версией. Второй `await vt` обращается к нему со старой версией, и проверка версии может вызвать `InvalidOperationException`.
+
+Если внутри оказался готовый результат или `Task<int>`, ошибка может не проявиться. Поэтому общее правило для вызывающего кода — ожидать полученный `ValueTask<T>` один раз. Если значение понадобится дважды, сохраните результат первого `await`. Если нескольким потребителям нужно ожидать одну операцию, один раз вызовите `AsTask()` до первого ожидания и передавайте им полученный `Task<T>`.
 
 >## Почему нельзя использовать **async void**?
 > Частота: часто
@@ -177,22 +229,75 @@ private static async Task Method1Async()
 
 Использовать **GC.TryStartNoGCRegion** и **GC.EndNoGCRegion.**
 
->## Что такое неуправляемые ресурсы?
-> Частота: средне
-
-**Неуправляемые ресурсы** (unmanaged resources) — это ресурсы, которые находятся **вне контроля среды CLR**. Например файлы, которые являются частью операционной  системы.
->## В чем отличие IDisposable и Finalizer?
+>## Чем управляемый ресурс отличается от неуправляемого и как работают Dispose и Finalize?
 > Частота: редко
 
-**Метод .Dispose()** вызывается разработчиком, когда нам нужно освободить неуправляемые ресурсы. Конечный .Dispose() вызовет системные функции ОС, сам GC в процессе никак участвовать не будет.  
-**Когда полезен:**
-- Детерминированность - ресурсы будут очищены сразу после выполнения метода, когда будет вызван финализатор - неизвестно.
-- Производительность - объекты с финализаторами требуют дополнительных шагов при очистке памяти. У такого объкта при первой очистке будет сначала вызван финализатор и лишь при повторной объект будет очищен.  
-**Финилизатор** вызывется GC, когда он определяет объект, как подходящий к очистке.  
-**Когда полезен:**
-- Тяжело контролировать жизненный цикл объектов, использавание объктов в сложных асинхронных/многопоточных сценариях.
-- Как дополнительный способ защитится от не вызова .Dispose().
+**Управляемый ресурс** — объект .NET, памятью которого управляет GC. Если объект реализует `IDisposable`, владелец вызывает `Dispose()`, чтобы завершить работу с ним. В примере это `MemoryStream`.
 
+**Неуправляемый ресурс** — ресурс, временем жизни которого GC не управляет. За его освобождение отвечает владелец, даже если этот владелец — управляемый объект.
+
+```csharp
+public class ResourceOwner : IDisposable
+{
+    private IntPtr _buffer;
+    private readonly MemoryStream _stream = new();
+    private bool _disposed;
+
+    public ResourceOwner()
+    {
+        _buffer = Marshal.AllocHGlobal(1024);
+    }
+
+    public void Dispose()
+    {
+        Dispose(true);
+
+        GC.SuppressFinalize(this); // Очистка выполнена, финализатор для этого экземпляра больше не нужен.
+    }
+
+    ~ResourceOwner()
+    {
+        Dispose(false);
+    }
+
+    protected virtual void Dispose(bool disposing)
+    {
+        if (_disposed)
+            return;
+
+        // Освобождаем управляемые ресурсы
+        if (disposing)
+        {
+            _stream.Dispose();
+        }
+
+        // Освобождаем неуправляемые ресурсы
+        if (_buffer != IntPtr.Zero)
+        {
+            Marshal.FreeHGlobal(_buffer);
+            _buffer = IntPtr.Zero;
+        }
+
+        _disposed = true;
+    }
+}
+```
+
+>## Какое исключение получит вызывающий код, если ошибки возникнут и в теле using, и в Dispose()?
+
+```csharp
+using (var writer = new FailingWriter())
+{
+    throw new InvalidOperationException("Ошибка обработки");
+} // При выходе вызывается writer.Dispose().
+
+sealed class FailingWriter : IDisposable
+{
+    public void Dispose() => throw new IOException("Ошибка сброса буфера");
+}
+```
+
+Наружу выйдет `IOException`. Исходная ошибка обработки автоматически не попадёт в `InnerException`. Если нужны обе для диагностики, исходную ошибку можно залогировать внутри `using` до вызова `Dispose()`.
 
 >## IEnumerable<T> vs IQueryable<T>
 > Частота: средне
