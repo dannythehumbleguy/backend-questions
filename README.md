@@ -8,6 +8,7 @@
 # Темы 
 
 - [Backend](backend/questions.md)
+- [Базы данных](backend/database.md)
 - [.NET C#](dotnet/questions.md)
 - [AWS](aws/questions.md)
 - [Базовые понятия backend](backend/basics.md)
