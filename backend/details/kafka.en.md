@@ -8,89 +8,74 @@
 
 ## Topic structure
 
-**Segment** — a storage unit in Kafka containing a set of messages.
+A **segment** is part of a partition’s log on disk.
 
-**Offset** — a position identifying a consumer's progress in reading messages.
+An **offset** identifies a record’s position in a partition. The **committed offset** tells a group where to resume after a restart. In Confluent.Kafka, `Commit(result)` for record 42 commits position 43.
 
 <img src="../images/kafka-2.png" alt="" width="600">
 
 ## Parallel consumption
 
-**Partition** — a unit of consumption parallelism: a subset of messages in a topic.<br>
-**Messages** with the same key are sent to the same partition, distributing load while preserving their order.
+A **partition** is an ordered part of a topic. Consumers can read different partitions in parallel. Kafka preserves record order within each partition.
 
-**Partition selection can be based on:**
+With hash partitioning, identical keys map to the same partition as long as key serialization, the partitioning algorithm and the partition count stay the same. The producer selects a partition for records without a key.
 
-- A key: messages with the same key go to one partition, preserving their consumption order.
-- Random selection: the message is assigned to a partition without a specific key.
-
-Each partition has a leader on one broker and follower replicas on other brokers.<br>
-The leader replicates data to the followers. Writes and reads go through the leader; followers hold replicated data.<br>
-Leader reassignment occurs automatically after failure.
+Each partition has a leader that accepts writes. Followers copy its data. If the leader fails, Kafka can elect a new one from the available replicas.
 
 <img src="../images/kafka-3.png" alt="" width="600">
 
 ## Producer
 
-**Producer acknowledgement options:**
+The `acks` setting controls which acknowledgements the producer waits for.
 
-- None — no delivery acknowledgement.
-- Leader — acknowledgement after the leader receives the message.
-- All — acknowledgement after replication to the required in-sync replicas. An unavailable required replica can cause a producer error.<br>
-  **min.insync.replicas** configures the minimum number of in-sync replicas required for this guarantee.
+- `0` — send without waiting for a response.
+- `1` — wait for the leader to append the record to its log.
+- `all` — wait for every in-sync replica (ISR) of the partition to acknowledge the write.
 
-**Performance** — a tradeoff between low delivery latency and high throughput.
+With `acks=all`, `min.insync.replicas` sets the minimum ISR size, including the leader.
 
-**Producer batching settings:**
+| ISR size | Result with `min.insync.replicas=2` and `acks=all` |
+|---|---|
+| 3 | All three must acknowledge |
+| 2 | Both must acknowledge |
+| 1 | The write fails |
 
-- BatchSize — total event size.
-- BatchNumMessages — number of events.
-- LingerMs — how long to wait for additional messages.
+In Confluent.Kafka, `BatchSize` limits bytes per batch, `BatchNumMessages` limits records per batch and `LingerMs` limits how long the producer waits to fill a batch.
 
-## Consumer (ADD DELIVERY GUARANTEES)
+## Consumer
 
-**Consumer Groups** distribute consumption across consumers.<br>
-Each consumer in a group reads a distinct subset of partitions, allowing consumption to scale and balancing the load.
+A **consumer group** is a set of consumers that share the work of reading a topic. Kafka assigns each partition to one consumer in the group at a time. One consumer can read several partitions.
 
-**Processing guarantees:**
+### Manual offset commits
 
-- Mostly once
-
-```csharp
-ConsumeResult<string, string> result = consumer.Consume();
-if(result != null)
-{
-	consumer.Commit(result);
-	Process(result)
-}
-```
-
-- At least once
+**At-most-once** commits the offset first. A crash after the commit can lose the record.
 
 ```csharp
-ConsumeResult<string, string> result = consumer.Consume();
-if(result != null)
-{
-	var isSuccess = Process(result);
-	if(isSuccess)
-		consumer.Commit(result);
-}
+var result = consumer.Consume(cancellationToken);
+consumer.Commit(result);
+Process(result);
 ```
 
-**Performance:**
+**At-least-once** commits after successful processing. A crash before the commit can cause the record to be processed again.
 
-- One commit per message, as in the examples above.
-- One commit per N messages — higher throughput.
-  ```csharp
-  // EnableAutoCommit = true
-  // AutoCommitIntervalMs = 5000;
-  ConsumeResult<string, string> result = consumer.Consume();
-  if(result != null)
-  {
-  	Process(result)
-  	consumer.StoreOffset(result); // Or EnableAutoOffsetStore = true: automatically store the offset after consumption
-  }
-  ```
+```csharp
+var result = consumer.Consume(cancellationToken);
+Process(result);
+consumer.Commit(result);
+```
+
+`Consume` advances the read position before processing. If the loop skips a failure at offset 11 and commits record 12 in the same partition, the group resumes at 13. Retry record 11 or stop consuming that partition.
+
+### Background commits
+
+```csharp
+// EnableAutoCommit = true, EnableAutoOffsetStore = false
+var result = consumer.Consume(cancellationToken);
+Process(result);
+consumer.StoreOffset(result);
+```
+
+`StoreOffset` stores the position locally. The client sends it to the broker at the interval set by `AutoCommitIntervalMs`.
 
 ## Advantages
 

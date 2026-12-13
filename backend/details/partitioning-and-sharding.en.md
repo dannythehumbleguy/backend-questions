@@ -33,15 +33,14 @@ Each record has a key, and there are relatively few distinct keys. Create a mapp
 
 ### Key based
 
-Hash a column value and take the remainder after dividing by the number of shards; the result identifies the shard.<br>
-***Shard = H(n) div k***, where k is the shard count, n is the column value, and H is the hash function.
+`shard = H(key) mod k`, where `H` is a stable hash function with a nonnegative result and `k` is the number of shards. Shard numbering starts at zero. With a hash of 17 and four shards, `17 mod 4 = 1`.
 
 <img src="../images/partitioning-and-sharding-3.png" alt="" width="600">
 
 **Considerations**
 
 - Data is distributed without meaningful ordering.
-- Adding or removing shards redistributes the entire dataset.
+- Changing the shard count requires recalculating the mapping for every key. Only records assigned to a different shard need to move.
 
 ### vBuckets
 

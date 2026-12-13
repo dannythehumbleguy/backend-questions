@@ -78,19 +78,19 @@ ValueTask<int> vt = SomeValueTaskReturningMethodAsync();
 int result = vt.GetAwaiter().GetResult();
 ```
 
->## Why should you avoid **async void**?
+>## Why avoid `async void` in ASP.NET Core?
 > Frequency: often
 
-- There is no Task instance for tracking completion.
-- You cannot await the method.
-- The caller cannot catch its asynchronous exceptions in the usual way.
-- Exceptions propagate to the main execution context.
+An `async void` method returns no `Task`, so the caller cannot await its completion.
 
-## **Why can't you use await inside lock? (2)**
+ASP.NET Core has no custom `SynchronizationContext` by default. .NET throws an unhandled exception from `async void` on a thread pool thread. **This terminates the entire application process.**
+
+>## Why can't you use `await` inside `lock`?
 > Frequency: often
 
-The **non-Slim** synchronization primitives discussed here block the current thread while waiting for a resource, conflicting with the goal of releasing threads during asynchronous waits.
-**How can you solve this?**
+C# forbids `await` inside a `lock` statement. When locking an `object`, the thread that acquired the `Monitor` must release it. After `await`, execution may resume on a different thread.
+
+`SemaphoreSlim` has no thread affinity. `WaitAsync()` waits for access without blocking the thread.
 ```csharp
 private static readonly SemaphoreSlim _semaphore = new SemaphoreSlim(1, 1);
 

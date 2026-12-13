@@ -86,15 +86,45 @@ Comparison:
 | A powerful query language supports complex queries | Simpler query interfaces can process unstructured data efficiently |
 | Stricter enforcement of ACID properties | Often designed for easy scaling and expansion |
 
->## How do pessimistic and optimistic locking differ? What types of locking are there?
+>## How do optimistic and pessimistic locking differ?
 > Frequency: sometimes
 
-**Optimistic locking** assumes that data used by a transaction will not be changed by another transaction while it runs.
-If a conflict occurs, the transaction fails and usually needs to be retried. PostgreSQL row-version metadata includes `xmin`, `xmax`, and `ctid`.  
-**Pessimistic locking** explicitly blocks conflicting reads or writes at the database level, for example using `SELECT FOR UPDATE` in PostgreSQL.
+**Optimistic locking** checks at save time whether the row has changed since it was read. The application keeps no transaction open while the manager edits the price.
 
-**Conclusion**: If concurrency conflicts are frequent, **pessimistic locking** may be preferable because aborting and restarting transactions with **optimistic locking** is costly. Otherwise, optimistic locking can avoid the overhead of database locks.  
-<img src="images/optimistic-pessimistic-locks.png" width="900">
+The application increments the product’s `version` column on every update. Each manager submits the version they read when opening the form.
+
+```sql
+-- Both managers read price = 1000 and version = 1
+SELECT price, version FROM products WHERE id = 7;
+
+-- Manager A
+UPDATE products
+SET price = 1200, version = version + 1
+WHERE id = 7 AND version = 1; -- 1 row updated
+
+-- Manager B, after A commits
+UPDATE products
+SET price = 900, version = version + 1
+WHERE id = 7 AND version = 1; -- 0 rows updated
+```
+
+<img src="images/locking-optimistic.en.png" alt="A saves 1200 and advances the version to 2. B submits version 1, so the price stays at 1200." width="780">
+
+Zero rows updated means someone changed or deleted the product. Here the application shows B the current price and asks them to review the change.
+
+**Pessimistic locking** locks the row before changing it. In PostgreSQL, `SELECT … FOR UPDATE` makes other transactions wait before they can update, delete or lock the same row for update. A plain `SELECT` reads the visible version without waiting.
+
+```sql
+-- Transaction A
+BEGIN;
+SELECT price FROM products WHERE id = 7 FOR UPDATE;
+UPDATE products SET price = 1200 WHERE id = 7;
+COMMIT;
+```
+
+<img src="images/locking-pessimistic.en.png" alt="At Read Committed, B immediately reads 1000. SELECT FOR UPDATE waits for A to commit and returns 1200." width="780">
+
+After the wait, the application compares the price with the original value. The price has changed, so B rolls back. `FOR UPDATE` does not perform that comparison.
 
 >## What are indexes? What are their disadvantages?
 > Frequency: often
@@ -270,20 +300,26 @@ This is how bulk inserts work in [popular libraries](https://github.com/borisdj/
 >## How does a choreographed SAGA work?
 > Frequency: sometimes
 
-A sequence of local transactions, each updating its database and publishing a message that initiates the next local transaction.<br>
-If a local transaction fails, compensating messages are published. All operations run asynchronously.
+Each service commits its part of the operation and publishes an event. The event triggers the next service’s transaction. On failure, services can retry a step or compensate for completed steps.
 
-This approach gives up the isolation property of ACID.
+Other transactions can see intermediate results.
 
 >## How does an orchestrated SAGA work?
 > Frequency: sometimes
 
-The orchestrator contacts the participants and checks whether they are ready to execute a transaction. If any participant is not ready, the transaction is aborted. If all are ready, each participant commits its changes. If an operation cannot commit, compensating operations run for the transactions that have already completed. All operations run asynchronously.
+The orchestrator sends commands to services in sequence. Each service commits its own local transaction. If a step fails, the orchestrator can retry it or trigger compensation.
+
+If payment is declined, the orchestrator asks the inventory service to release the reservation and the order service to cancel the order. Each compensation runs in a new transaction.
 
 >## What is 2PC (two-phase commit)?
 > Frequency: rarely
 
-Before executing the transaction, the coordinator locks the resources and then attempts to complete it. If it fails, the transaction is rolled back and the locks are released. All operations run synchronously.
+**Two-phase commit (2PC)** ensures that participants in a distributed transaction all commit or all roll back.
+
+1. **Prepare.** The coordinator asks each participant to prepare its changes. Each participant durably records its prepared state and votes yes, or votes no.
+2. **Commit / Rollback.** The coordinator records a commit decision if everyone voted yes. Otherwise it chooses rollback. It sends the decision to all participants.
+
+If the coordinator becomes unavailable, prepared participants may hold locks while waiting for the decision.
 
 >## What is DDD?
 > Frequency: rarely
@@ -376,19 +412,13 @@ REST APIs are commonly used for web clients, while RPC APIs are often used for c
 >## What is the CAP theorem?
 > Frequency: rarely
 
-Brewer's theorem describes three distributed-system properties: consistency, availability, and partition tolerance. A system cannot fully guarantee all three simultaneously.
+**CAP** says that during a network partition, a distributed system cannot guarantee both linearizability and availability.
 
-**Consistency** – data across nodes does not contradict itself at a given point in time.
+- **C (Consistency)** — operations appear to run one at a time on a single copy of the data. If one finishes before another starts, they appear in that order.
+- **A (Availability)** — every request to a functioning node eventually gets a result.
+- **P (Partition tolerance)** — the system accounts for loss of communication between groups of nodes.
 
-**Availability** – every request to the distributed system receives a valid response, although that response may not contain the latest data.
-
-**Partition tolerance** – the system continues to operate when it is split into isolated groups of nodes by network failures.
-
-**Database examples:**
-
-- CA: PostgreSQL, MSSQL
-- AP: Cassandra, DynamoDB
-- CP: MongoDB, Redis
+Two nodes hold a balance of 100. They lose contact. The first confirms a write of 200. If the second then returns 100, it breaks consistency. If it waits for the network to recover, it cannot guarantee availability during an indefinite partition.
 
 >## What message-delivery guarantees are there?
 > Frequency: sometimes
@@ -399,11 +429,12 @@ From easiest to hardest to implement:
 - **At-least-once** – a message is delivered one or more times, so duplicates are possible.
 - **Exactly-once** – a message is delivered exactly once.
 
->## How can you ensure exactly-once processing when retrying HTTP requests?
+>## How do you prevent duplicate effects when retrying HTTP requests?
 > Frequency: often
 
-Use an **idempotency key**:<br>
-Store each request in the database with a key sent alongside the request. The receiver records the key when it first processes the operation and ignores subsequent requests with that key.
+The client reuses the same `Idempotency-Key` on retries. In one database transaction, the server records the key, applies the change and saves the result. A unique constraint on client, operation and key protects against concurrent retries.
+
+If the response is lost after commit, the server returns the saved result. For external payments, pass the same key to a provider that supports idempotency.
 
 >## How do microservices differ from a monolith?
 > Frequency: often
@@ -647,31 +678,29 @@ Examples:
 >## How does JWT authentication work?
 > Frequency: sometimes
 
-A **JWT (JSON Web Token)** is a string consisting of three dot-separated parts:
+**JWT** carries claims about a user or another subject. A signed JWT in compact JWS format has three parts.
 
-- **Header** – contains the algorithm and token type.
-- **Payload** – contains claims such as creation time, expiration, user ID, and roles.
-- **Signature** – calculated using a one-way hash function as follows:<br>
-  `SHA256(base64(header) + ”.” + base64(payload), your_secret_key)`
+- **Header** — signing algorithm and token type.
+- **Payload** — claims such as user ID, roles and expiration time.
+- **Signature** — lets the recipient verify authenticity and integrity.
 
-Verifying a JWT signature confirms that a trusted source signed the data and that it has not been altered since signing.
+`HS256` uses a shared secret. `Base64Url` omits `=` padding.
 
-The example below uses JWT authentication with access and refresh tokens.
+```text
+data = Base64Url(header) + "." + Base64Url(payload)
+signature = Base64Url(HMAC_SHA256(secretKey, data))
+token = data + "." + signature
+```
 
-An **access token** grants authorized access to a resource. In a browser, **store it in application memory**.
+The signature does not hide the payload. The server checks the allowed algorithm, signature, issuer (`iss`), audience (`aud`) and validity period (`exp` and, if present, `nbf`).
 
-A **refresh token** is used to request a new access/refresh token pair. In a browser, **store it only in an HttpOnly cookie**; on the backend, **store it in Redis**.
+An **access token** grants access to an API. A **refresh token** lets the client obtain a new access token. A browser app can keep the access token in memory and the refresh token in an `HttpOnly`, `Secure` cookie.
 
-<img src="images/jwt-authentication.png" alt="" width="600">
-
-**Security considerations:**
-
-- Possessing a JWT does not let an attacker forge it or create a valid replacement without the signing key.
-- A stolen access token grants access only until it expires. A refresh token is harder to steal and is used only with the authentication service.
+<img src="images/jwt-authentication.png" alt="Sign-in, API access and token refresh" width="600">
 
 >## How do JWTs and cookies differ?
 > Frequency: rarely
 
-- Browsers automatically store cookies and attach them to requests. JWTs do not have that built-in behavior.
-- JWTs are convenient for backend API calls where the token is part of configuration.
-- HttpOnly and Secure flags can improve cookie security, but cookies are susceptible to CSRF attacks. JWT usage is less exposed to CSRF when tokens are sent explicitly, but tokens must be protected from XSS attacks.
+**JWT** is a token format. A **cookie** stores and transmits data in a browser. A cookie can contain a JWT.
+
+Browsers attach matching cookies automatically, so cookie-based authentication needs CSRF protection. When an app sets the `Authorization` header itself, the browser does not attach that token automatically. Both approaches need XSS protection.
