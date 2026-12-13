@@ -2,60 +2,87 @@
 
 # Transaction isolation levels
 
-## Introduction
+An **isolation level** determines which changes a transaction can see from other transactions and which outcomes are possible when transactions run concurrently.
 
-**Transaction isolation levels** describe database guarantees for concurrent access. Choosing a level defines which inconsistencies are acceptable. Stronger guarantees generally require more work and can reduce performance. The choice is a **tradeoff between operation throughput and data consistency**.
+## Transaction anomalies
 
-## Anomalies
+Time runs from top to bottom. Red highlights the step where the anomaly becomes visible.
 
-Stronger isolation levels address additional anomalies, described below.
+### Dirty read
 
-1. **Lost updates**
-   Two requests change the same data using the same initial value, and one result overwrites the other. *Both clients below read A=30 and calculate new values. Client 2 is slower, so A=40 is written first and then overwritten with A=35.*
+A transaction reads another transaction’s uncommitted change. If the writer rolls back, the value the reader saw is never committed.
 
-   <img src="../images/transaction-isolation-1.png" alt="" width="600">
+<img src="../images/anomaly-dirty-read.en.png" alt="A reads a balance of 200 before B rolls back the change." width="760">
 
-   **Problem**: an operation was performed, but its result was lost, potentially contradicting other system data.
-2. **Dirty reads**<br>
-   A transaction reads data that another transaction has not committed.<br>
-   *One transaction writes A=10 and continues running, while another request can already read A=10.*
-   <img src="../images/transaction-isolation-2.png" alt="" width="600">
+PostgreSQL prevents dirty reads. At step 3, a plain `SELECT` returns 100.
 
-   **Problem**: the data may represent an invalid state. If the writer rolls back, the reader has observed data that never became committed.
-3. **Non-repeatable reads**
-   Reading the same row twice within one transaction returns different values. *Another transaction updates the row between the two reads, so the second result differs.*
+### Dirty write
 
-   <img src="../images/transaction-isolation-3.png" alt="" width="600">
+A transaction overwrites another transaction’s uncommitted change to the same row.
 
-   *Note: the row can also be deleted rather than updated.*
+<img src="../images/anomaly-dirty-write.en.png" alt="B overwrites 200 with 300 before A commits." width="760">
 
-   **Problem**: transaction logic can depend on a value that changes and produce an invalid system state.
-4. **Phantom reads**
-   Repeating a query for rows matching a condition within one transaction returns a different set. *The query initially returns three rows and later four because the matching range changed.*
+In PostgreSQL, the second `UPDATE` at step 3 waits for A to finish.
 
-   <img src="../images/transaction-isolation-4.png" alt="" width="600">
+### Lost update
 
-   *Note: changes or deletions can also alter the matching set.*
+A client calculates a new value from stale data and overwrites a change another client has already committed.
 
-   **Problem**: transaction logic can depend on a result that changes and produce an invalid system state.
+<img src="../images/anomaly-lost-update.en.png" alt="Both clients read 30. A writes 40, then B writes 35. The expected balance was 45." width="760">
 
-## Transaction isolation levels
+The first client’s increment is lost. To preserve both increments, calculate the new balance in the `UPDATE` itself. The second update then applies its increment to the updated balance or fails with a serialization error if the isolation level requires a retry.
 
-The following table maps the anomalies to isolation levels: ➕ means prevention, while ➖ means the anomaly is allowed.
+```sql
+UPDATE accounts SET balance = balance + 10 WHERE id = 1; -- 30 → 40
+UPDATE accounts SET balance = balance + 5  WHERE id = 1; -- 40 → 45
+```
 
-| Isolation level | **Phantom read** | **Non-repeatable read** | **Dirty read** | **Lost update** |
-| --- | --- | --- | --- | --- |
-| **Read uncommitted** | **➖** | **➖** | **➖** | ➕ |
-| **Read committed** | **➖** | **➖** | ➕ | ➕ |
-| **Repeatable read** | ➖ | ➕ | ➕ | ➕ |
-| **Serializable** | ➕ | ➕ | ➕ | ➕ |
+### Non-repeatable read
 
-### Key differences:
+A transaction reads **the same row** again and finds a different value or no row at all. Another transaction committed an update or deletion between the two reads.
 
-- **Dirty reads**: a transaction reads data that **has not been committed** and may be rolled back.
-- **Non-repeatable reads**: another transaction **commits** a change between two reads of the same row, changing the result.
+<img src="../images/anomaly-non-repeatable-read.en.png" alt="A reads 100 before B commits and 200 afterward for the same account." width="760">
 
-## Further topics to add or study:
+### Phantom read
 
-- How do isolation levels prevent their respective anomalies?
-- How do you choose the required isolation level?
+A transaction repeats a query **with the same condition** and gets a different set of rows after another transaction commits. The number of rows can stay the same.
+
+<img src="../images/anomaly-phantom-read.en.png" alt="The first query returns open orders 1, 2 and 3. After B commits, the same query also returns order 4." width="760">
+
+### Read skew
+
+A transaction reads related values from different snapshots. The values it sees never existed together in any committed state of the database.
+
+<img src="../images/anomaly-read-skew.en.png" alt="A reads account 1 before a transfer of 30 and account 2 afterward, getting a total of 230." width="760">
+
+The accounts total 200 both before and after the transfer. Transaction A counts the transferred 30 twice.
+
+### Write skew
+
+Two transactions check the same condition and update different rows. Each change alone preserves the condition, but together they violate it.
+
+At least one doctor must remain on duty. Each doctor can go off duty only if another doctor is still on duty.
+
+<img src="../images/anomaly-write-skew.en.png" alt="Both doctors see two doctors on duty and each goes off duty. After both transactions commit, no one is on duty." width="760">
+
+If the transactions ran one at a time, the second doctor would see that they were the only one left and stay on duty.
+
+The same problem can occur when booking a meeting room. If no bookings overlap the requested time slot, `SELECT ... FOR UPDATE` finds no rows to lock. Both transactions can pass the availability check and insert overlapping bookings.
+
+## Which anomalies does each PostgreSQL isolation level prevent?
+
+**Yes** means the level prevents the anomaly. Both transactions use the same isolation level without explicit locks. Each client reads, calculates and writes within a single transaction.
+
+PostgreSQL accepts Read Uncommitted and gives it the same guarantees as Read Committed, the default. PostgreSQL also prevents phantom reads at Repeatable Read, although the SQL standard allows them at that level.
+
+If PostgreSQL returns a serialization failure (`40001`), retry the entire transaction, including all checks.
+
+| Anomaly | Read Uncommitted | Read Committed | Repeatable Read | Serializable |
+|---|---|---|---|---|
+| Dirty read | Yes | Yes | Yes | Yes |
+| Dirty write | Yes | Yes | Yes | Yes |
+| Lost update | No | No | Yes | Yes |
+| Non-repeatable read | No | No | Yes | Yes |
+| Phantom read | No | No | Yes | Yes |
+| Read skew | No | No | Yes | Yes |
+| Write skew | No | No | No | Yes |
