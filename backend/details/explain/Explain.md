@@ -1,3 +1,5 @@
+Русский | [English](Explain.en.md)
+
 [Базы данных](../../database.md#производительность)
 
 # Как читать EXPLAIN в PostgreSQL

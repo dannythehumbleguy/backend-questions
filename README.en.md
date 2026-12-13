@@ -8,10 +8,9 @@
 # Topics
 
 - [Backend](backend/questions.en.md)
+- [Databases](backend/database.en.md)
 - [.NET C#](dotnet/questions.en.md)
 - [AWS](aws/questions.en.md)
-- [Backend fundamentals](backend/basics.en.md)
-- [.NET/C# fundamentals](dotnet/basics.en.md)
 
 # Contribution guidelines
 > 1. Questions should come from real interviews, follow the existing structure, and have short answers.

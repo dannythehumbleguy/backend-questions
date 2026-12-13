@@ -34,10 +34,58 @@ lock(B)
 - **Semaphore** — limits the number of threads that can access a resource simultaneously.
 - **Interlocked** — atomic operations on shared variables, mainly numeric ones.
 
+>## What does `volatile` mean in C#?
+
+`volatile` is a field modifier that restricts compiler optimizations and constrains the order of memory operations.
+
+**Publishing a singleton safely**
+
+```csharp
+public class Singleton
+{
+    private static volatile Singleton? _instance;
+
+    private static readonly object _sync = new();
+
+    private Singleton()
+    {
+    }
+
+    public static Singleton Instance
+    {
+        get
+        {
+            // Acquire: a thread that sees the published reference also sees
+            // the writes made during initialization.
+            var instance = _instance;
+            if (instance is not null)
+                return instance;
+
+            lock (_sync)
+            {
+                // Another thread may have created the instance while we waited.
+                if (_instance is null)
+                    // Release: initialization writes happen before
+                    // the reference is published through _instance.
+                    _instance = new Singleton();
+
+                return _instance;
+            }
+        }
+    }
+}
+```
+
+**Reading a flag in a loop**
+
+One thread spins in `while (!_ready) { }` while another sets `_ready = true`. With an ordinary field, the JIT may move the read outside the loop. The loop can then keep testing the original value indefinitely. Declaring `private volatile bool _ready;` makes each iteration read the field again.
+
+If the same lock protects every access to the field, `volatile` is redundant.
+
 >## What is ValueTask<T>, and why is it useful?
 > Frequency: often
 
-**ValueTask\<T>** — a value-type wrapper around Task\<T> or T. It can avoid unnecessary heap allocations of Task\<T>.
+`ValueTask<T>` is a struct that can hold a result of type `T` or reference a `Task<T>` or `IValueTaskSource<T>`. Returning a result directly or reusing a source can avoid allocating a new task for each call.
 
 >## When should you use ValueTask<T>?
 > Frequency: sometimes
@@ -66,7 +114,7 @@ ValueTask<int> vt = SomeValueTaskReturningMethodAsync();
 // BAD: awaits multiple times
 ValueTask<int> vt = SomeValueTaskReturningMethodAsync();
 int result = await vt;
-int result2 = await vt;
+int result2 = await vt; // The source may already be serving another operation.
 
 // BAD: awaits concurrently (and, by definition then, multiple times)
 ValueTask<int> vt = SomeValueTaskReturningMethodAsync();
@@ -77,6 +125,10 @@ Task.Run(async () => await vt);
 ValueTask<int> vt = SomeValueTaskReturningMethodAsync();
 int result = vt.GetAwaiter().GetResult();
 ```
+
+**Why can the second `await` fail?** A `ValueTask<int>` can refer to a pooled `IValueTaskSource<int>` and carry an operation token. Once the first await retrieves the result, the source can return to the pool. Reusing the source changes the token. A second await with the old token can throw `InvalidOperationException`.
+
+A direct result or a task-backed value may hide the problem. A caller can safely await the value once and reuse the result. If several callers need to await the same operation, a single call to `AsTask()` before the first await gives them a shared `Task<T>`.
 
 >## Why avoid `async void` in ASP.NET Core?
 > Frequency: often
@@ -176,24 +228,87 @@ The **Common Language Runtime**.
 
 Use **GC.TryStartNoGCRegion** and **GC.EndNoGCRegion**.
 
->## What are unmanaged resources?
-> Frequency: sometimes
-
-**Unmanaged resources** are resources **outside the CLR's control**, such as operating-system file resources.
->## How do IDisposable and finalizers differ?
+>## How do managed and unmanaged resources differ, and how do Dispose and Finalize work?
 > Frequency: rarely
 
-**.Dispose()** is called by the developer to release unmanaged resources. The final cleanup calls operating-system APIs; GC does not perform that cleanup itself.
-**When it is useful:**
-- Determinism: resources are released immediately; finalizer timing is unknown.
-- Performance: finalizable objects require extra collection steps. They are finalized before their memory can be reclaimed by a later collection.
-A **finalizer** is scheduled when GC identifies an object as eligible for collection.
-**When it is useful:**
-- Object lifetimes are difficult to control, for example in complex asynchronous or multithreaded scenarios.
-- As a fallback when .Dispose() was not called.
+A **managed resource** is a .NET object whose memory the GC manages. The owner calls `Dispose()` on an owned `IDisposable` when it is finished with it. Here the managed object is a `MemoryStream`.
 
+An **unmanaged resource** has a lifetime outside the GC’s control. Its owner is responsible for releasing it, even when the owner is a managed object.
+
+```csharp
+public class ResourceOwner : IDisposable
+{
+    private IntPtr _buffer;
+    private readonly MemoryStream _stream = new();
+    private bool _disposed;
+
+    public ResourceOwner()
+    {
+        _buffer = Marshal.AllocHGlobal(1024);
+    }
+
+    public void Dispose()
+    {
+        Dispose(true);
+
+        GC.SuppressFinalize(this); // Cleanup is complete. This instance no longer needs finalization.
+    }
+
+    ~ResourceOwner()
+    {
+        Dispose(false);
+    }
+
+    protected virtual void Dispose(bool disposing)
+    {
+        if (_disposed)
+            return;
+
+        // Release managed resources
+        if (disposing)
+        {
+            _stream.Dispose();
+        }
+
+        // Release unmanaged resources
+        if (_buffer != IntPtr.Zero)
+        {
+            Marshal.FreeHGlobal(_buffer);
+            _buffer = IntPtr.Zero;
+        }
+
+        _disposed = true;
+    }
+}
+```
+
+>## Which exception reaches the caller if both the using block and Dispose() throw?
+
+```csharp
+using (var writer = new FailingWriter())
+{
+    throw new InvalidOperationException("Processing failed");
+} // Leaving the block calls writer.Dispose().
+
+sealed class FailingWriter : IDisposable
+{
+    public void Dispose() => throw new IOException("Flush failed");
+}
+```
+
+The caller receives the `IOException`. The original processing error does not automatically become its `InnerException`. Logging the first exception inside the `using` block preserves it for diagnostics before `Dispose()` runs.
 
 >## IEnumerable<T> vs IQueryable<T>
 > Frequency: sometimes
 
 IQueryable\<T> is used for querying remote data sources, while IEnumerable\<T> represents data already in memory or computed during enumeration.
+
+>## What is an ORM? What data-loading strategies are available?
+> Frequency: rarely
+
+An **ORM** maps database tables to objects in a programming language.
+
+Data-loading strategies:
+
+- **Eager Loading** – retrieve all required data upfront in one query.
+- **Lazy Loading** – retrieve data when it is accessed.

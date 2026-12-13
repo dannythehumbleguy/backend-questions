@@ -1,3 +1,5 @@
+Русский | [English](mvcc.en.md)
+
 # Как работают MVCC и VACUUM в PostgreSQL?
 
 При **MVCC (Multiversion Concurrency Control)** PostgreSQL хранит несколько физических версий одной логической строки. `UPDATE` создаёт новую версию строки и помечает старую как заменённую.

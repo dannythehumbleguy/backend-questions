@@ -1,3 +1,5 @@
+Русский | [English](database.en.md)
+
 [Backend](questions.md)
 
 # Базы данных
